@@ -179,6 +179,8 @@ let
       exit 0
     '';
 
+  # what the stage 2 units require; everything else requires them
+  unitRequires = [ "mount-filesystems" ];
 in
 {
   imports = [
@@ -201,9 +203,38 @@ in
       initrd, one per {option}`preservation.preserveAt` entry. With an initrd the work is done in
       stage 1, before any unit starts, and this is empty.
 
-      Nothing waits for these on its own: a unit which reads or writes preserved state names them
-      in its `requires`.
+      Every other unit requires these, except `mount-filesystems` (which they require) and
+      shutdown units.
     '';
+  };
+
+  # Without an initrd, preservation stands in for stage 1: every unit starts after it, so none
+  # writes beneath a preserved path before it is mounted.
+  options.providers.services.units = lib.mkOption {
+    type = lib.types.attrsOf (
+      lib.types.submodule (
+        {
+          name,
+          config,
+          options,
+          ...
+        }:
+        {
+          # Users' trees reuse this type, but start in a session, after boot; only system units
+          # wait. The path tells them apart.
+          config.requires = lib.mkIf (
+            lib.take 3 options.requires.loc == [
+              "providers"
+              "services"
+              "units"
+            ]
+            && config.enable
+            && !(config.type ? shutdown)
+            && !lib.elem name (cfg.units ++ unitRequires)
+          ) cfg.units;
+        }
+      )
+    );
   };
 
   config = lib.mkIf (cfg.enable && entries != [ ]) {
@@ -219,9 +250,8 @@ in
     # bind mounts: `preservation.enable = true` evaluated cleanly and preserved nothing.
     #
     # The same commands run against the already-mounted root as a unit, after
-    # `mount-filesystems` because the preserved root has to be mounted first. Nothing else is
-    # behind it unless it says so: a unit which reads or writes preserved state names the
-    # entry's unit in its `requires`.
+    # `mount-filesystems` because the preserved root has to be mounted first. Every other unit
+    # waits for it; see `options.providers.services.units` above.
     assertions = lib.optionals config.boot.initrd.enable (
       map (entry: {
         assertion = conditionsFor entry.stateConfig != "";
@@ -258,7 +288,7 @@ in
           lib.nameValuePair entry.unit {
             description = "mount preserved state on ${entry.stateConfig.persistentStoragePath}";
 
-            requires = [ "mount-filesystems" ];
+            requires = unitRequires;
 
             type.oneshot.command = toString (mkScript "stage2" entry);
           }
