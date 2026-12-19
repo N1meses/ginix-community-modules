@@ -6,12 +6,13 @@
 # nothing configured is translated into finix options. See README.md for what translates.
 {
   config,
+  options,
   lib,
   pkgs,
   ...
 }:
 let
-  cfg = config.nixosCompat;
+  cfg = config.nixosGraft;
 
   evalNixos =
     modules:
@@ -32,6 +33,48 @@ let
   nixosEval = evalNixos [ cfg.config ];
   nixos = nixosEval.config;
   baseline = (evalNixos [ ]).config;
+
+  # services the configuration enables that ginix has a module of its own for
+  nativelyAvailable = lib.filter (
+    name:
+    let
+      enabled = c: (builtins.tryEval (c.services.${name}.enable or false == true)).value;
+    in
+    enabled nixos && !(enabled baseline)
+  ) (lib.attrNames (lib.intersectAttrs options.services nixosEval.options.services));
+
+  # ---- networking.firewall ----
+
+  portKinds = [
+    "allowedTCPPorts"
+    "allowedTCPPortRanges"
+    "allowedUDPPorts"
+    "allowedUDPPortRanges"
+  ];
+
+  addedPorts =
+    ports: base: lib.genAttrs portKinds (kind: lib.subtractLists (base.${kind} or [ ]) ports.${kind});
+
+  # finix's firewall has no per-interface ports, so these stay closed
+  interfacePorts = lib.filterAttrs (_: ports: lib.any (p: p != [ ]) (lib.attrValues ports)) (
+    lib.mapAttrs (
+      name: ports: addedPorts ports (baseline.networking.firewall.interfaces.${name} or { })
+    ) nixos.networking.firewall.interfaces
+  );
+
+  showPorts =
+    ports:
+    lib.concatStringsSep ", " (
+      lib.concatMap (
+        kind:
+        map (
+          p:
+          "${if lib.isAttrs p then "${toString p.from}-${toString p.to}" else toString p}/${
+            if lib.hasInfix "TCP" kind then "tcp" else "udp"
+          }"
+        ) ports.${kind}
+      ) portKinds
+    );
 
   # entries the configuration added
   added = attrs: base: lib.filterAttrs (name: _: !(base ? ${name})) attrs;
@@ -106,25 +149,124 @@ let
     name: service:
     get service "Group" (if get service "DynamicUser" false then userOf name service else null);
 
-  # A systemd time span in seconds, for the simple forms. `null` for none or anything else.
+  # A systemd time span such as `90`, `5min` or `1min 30s`, in whole seconds, rounded up.
+  # `null` for none, zero, `infinity` or anything unparseable.
   seconds =
     value:
     let
-      m = builtins.match " *([0-9]+) *(s|sec|m|min|h)? *" (toString value);
-      n = lib.toInt (lib.elemAt m 0);
-      unit = lib.elemAt m 1;
-      scale = {
-        s = 1;
-        sec = 1;
-        m = 60;
-        min = 60;
-        h = 3600;
+      microseconds = {
+        "" = 1000000;
+        us = 1;
+        usec = 1;
+        ms = 1000;
+        msec = 1000;
+        s = 1000000;
+        sec = 1000000;
+        second = 1000000;
+        seconds = 1000000;
+        m = 60000000;
+        min = 60000000;
+        minute = 60000000;
+        minutes = 60000000;
+        h = 3600000000;
+        hr = 3600000000;
+        hour = 3600000000;
+        hours = 3600000000;
+        d = 86400000000;
+        day = 86400000000;
+        days = 86400000000;
+        w = 604800000000;
+        week = 604800000000;
+        weeks = 604800000000;
       };
+      parts = builtins.split "([0-9]+) *([a-z]*)" (toString value);
+      terms = lib.filter lib.isList parts;
+      gapsAreBlank = lib.all (gap: builtins.match " *" gap != null) (lib.filter lib.isString parts);
+      known = lib.all (term: microseconds ? ${lib.elemAt term 1}) terms;
+      total = lib.foldl' (
+        sum: term: sum + lib.toIntBase10 (lib.elemAt term 0) * microseconds.${lib.elemAt term 1}
+      ) 0 terms;
     in
-    if value == null || m == null || n == 0 then
+    if value == null || terms == [ ] || !gapsAreBlank || !known || total == 0 then
       null
     else
-      n * scale.${if unit == null then "s" else unit};
+      (total + 999999) / 1000000;
+
+  # A byte count with systemd's base-1024 suffixes, e.g. `64M`. `null` if unparseable.
+  bytes =
+    value:
+    let
+      m = builtins.match " *([0-9]+) *([KMGTPE]?) *" value;
+      scale = {
+        "" = 1;
+        K = 1024;
+        M = 1048576;
+        G = 1073741824;
+        T = 1099511627776;
+        P = 1125899906842624;
+        E = 1152921504606846976;
+      };
+    in
+    if m == null then null else lib.toIntBase10 (lib.elemAt m 0) * scale.${lib.elemAt m 1};
+
+  # Limit*= as `ulimit` flags. bash scales these values, outside POSIX mode, by `scale` bytes.
+  ulimitKinds =
+    let
+      count = v: if builtins.match " *[0-9]+ *" v == null then null else lib.toIntBase10 v;
+      kib = v: lib.mapNullable (b: (b + 1023) / 1024) (bytes v);
+      kinds = flag: parse: { inherit flag parse; };
+    in
+    {
+      LimitNOFILE = kinds "n" count;
+      LimitNPROC = kinds "u" count;
+      LimitLOCKS = kinds "x" count;
+      LimitSIGPENDING = kinds "i" count;
+      LimitRTPRIO = kinds "r" count;
+      LimitCPU = kinds "t" seconds;
+      LimitMSGQUEUE = kinds "q" bytes;
+      LimitAS = kinds "v" kib;
+      LimitCORE = kinds "c" kib;
+      LimitDATA = kinds "d" kib;
+      LimitFSIZE = kinds "f" kib;
+      LimitMEMLOCK = kinds "l" kib;
+      LimitRSS = kinds "m" kib;
+      LimitSTACK = kinds "s" kib;
+    };
+
+  # A Limit*= value as `{ soft; hard; }` for ulimit. `null` if unparseable.
+  ulimitValueOf =
+    key: value:
+    let
+      limit = v: if v == "infinity" then "unlimited" else ulimitKinds.${key}.parse v;
+      parts = map limit (lib.splitString ":" (toString value));
+    in
+    if lib.elem null parts || lib.length parts > 2 then
+      null
+    else
+      {
+        soft = toString (lib.head parts);
+        hard = toString (lib.last parts);
+      };
+
+  # The service sets its own limits, so it can lower them but not raise them above what it
+  # inherits. Soft first, so a lowered hard limit is never below the soft one; soft again,
+  # in case it only fit under the new hard limit.
+  ulimitLinesOf =
+    service:
+    lib.concatLists (
+      lib.mapAttrsToList (
+        key: value:
+        let
+          v = ulimitValueOf key value;
+          flag = ulimitKinds.${key}.flag;
+        in
+        lib.optionals (v != null) [
+          "ulimit -S -${flag} ${v.soft} || true"
+          "ulimit -H -${flag} ${v.hard} || true"
+          "ulimit -S -${flag} ${v.soft} || true"
+        ]
+      ) (lib.intersectAttrs ulimitKinds service.serviceConfig)
+    );
 
   # The commands a unit runs, as one script: environment files, umask, working directory,
   # ExecStartPre, then ExecStart. A service execs its ExecStart so the supervisor sees it.
@@ -149,7 +291,6 @@ let
         else
           source;
       umask = get service "UMask" null;
-      nofile = get service "LimitNOFILE" null;
       workDir = get service "WorkingDirectory" null;
       start = getList service "ExecStart";
     in
@@ -159,9 +300,7 @@ let
         ++ exports
         ++ map envFile (getList service "EnvironmentFile")
         ++ lib.optional (umask != null) "umask ${toString umask}"
-        ++ lib.optional (nofile != null) (
-          "ulimit -n ${if toString nofile == "infinity" then "unlimited" else toString nofile} || true"
-        )
+        ++ ulimitLinesOf service
         ++ lib.optional (workDir != null) (
           let
             dir = lib.removePrefix "~" (stripFlags workDir);
@@ -208,6 +347,27 @@ let
         "notify"
         "fork"
       ];
+      # ready once its BusName is taken on the system bus
+      dbus =
+        let
+          busName = get service "BusName" null;
+        in
+        if busName == null then
+          "fork"
+        else
+          [
+            {
+              waitFor.check.command = pkgs.writeShellScript "${busName}-on-bus" ''
+                until ${pkgs.dbus}/bin/dbus-send --system --print-reply=literal \
+                  --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+                  org.freedesktop.DBus.NameHasOwner string:${lib.escapeShellArg busName} 2>/dev/null \
+                  | ${pkgs.gnugrep}/bin/grep -q true; do
+                  ${pkgs.coreutils}/bin/sleep 0.1
+                done
+              '';
+            }
+            "fork"
+          ];
       forking =
         if get service "PIDFile" null != null then
           [
@@ -226,6 +386,27 @@ let
     LogsDirectory = "/var/log";
     ConfigurationDirectory = "/etc";
   };
+
+  # `$STATE_DIRECTORY` and friends, which systemd sets and NixOS modules read
+  directoryVariablesOf =
+    service:
+    lib.concatMapAttrs (
+      kind: base:
+      let
+        # `source:destination` makes a symlink in newer systemd; the source is the directory
+        paths = map (entry: "${base}/${lib.head (lib.splitString ":" entry)}") (
+          lib.filter (d: d != "") (lib.concatMap (lib.splitString " ") (getList service kind))
+        );
+        variable = {
+          StateDirectory = "STATE_DIRECTORY";
+          RuntimeDirectory = "RUNTIME_DIRECTORY";
+          CacheDirectory = "CACHE_DIRECTORY";
+          LogsDirectory = "LOGS_DIRECTORY";
+          ConfigurationDirectory = "CONFIGURATION_DIRECTORY";
+        };
+      in
+      lib.optionalAttrs (paths != [ ]) { ${variable.${kind}} = lib.concatStringsSep ":" paths; }
+    ) directoryKinds;
 
   # StateDirectory= and friends, as tmpfiles rules
   directoriesOf =
@@ -248,7 +429,8 @@ let
   # NixOS renders `path` into `environment.PATH`; the unit takes `path` itself instead
   environmentOf =
     service:
-    lib.mapAttrs (_: toString) (
+    directoryVariablesOf service
+    // lib.mapAttrs (_: toString) (
       lib.filterAttrs (_: v: v != null) (removeAttrs service.environment [ "PATH" ])
     )
     // lib.listToAttrs (
@@ -444,7 +626,6 @@ let
     "EnvironmentFile"
     "WorkingDirectory"
     "UMask"
-    "LimitNOFILE"
     "PIDFile"
     "TimeoutSec"
     "TimeoutStartSec"
@@ -457,9 +638,20 @@ let
     "${k}Mode"
   ]) (lib.attrNames directoryKinds);
 
-  # Sandboxing, resource control and restart policy: dropped without a warning, since the
-  # service runs without them and every NixOS module sets some.
-  ignoredPrefixes = [
+  # Without effect here: output goes to the unit's log, readiness is translated, and there
+  # is no API filesystem setup to skip.
+  quietPrefixes = [
+    "Standard"
+    "Syslog"
+    "LogLevelMax"
+    "UtmpIdentifier"
+    "NotifyAccess"
+    "MountAPIVFS"
+    "RuntimeDirectoryPreserve"
+  ];
+
+  # systemd's sandboxing; providers.services has none of it
+  sandboxingPrefixes = [
     "Protect"
     "Private"
     "Restrict"
@@ -472,37 +664,49 @@ let
     "ReadWritePaths"
     "ReadOnlyPaths"
     "InaccessiblePaths"
+    "ExecPaths"
+    "NoExecPaths"
     "ProcSubset"
     "RemoveIPC"
     "KeyringMode"
+    "SecureBits"
     "IPAddress"
-    "Slice"
-    "CPU"
-    "Memory"
-    "IO"
-    "Tasks"
-    "Limit"
-    "Restart"
-    "StartLimit"
-    "Kill"
-    "SuccessExitStatus"
-    "Standard"
-    "SyslogIdentifier"
-    "Nice"
-    "OOMScoreAdjust"
-    "Delegate"
-    "NotifyAccess"
-    "Watchdog"
-    "UtmpIdentifier"
-    "RuntimeDirectoryPreserve"
   ];
+
+  hasPrefixIn = prefixes: key: lib.any (p: lib.hasPrefix p key) prefixes;
+
+  # settings that are translated, but not with this value
+  untranslatedValuesOf =
+    service:
+    let
+      setting = key: "${key}=${toString service.serviceConfig.${key}}";
+      unparsed = key: service.serviceConfig ? ${key} && seconds (get service key null) == null;
+      limits = lib.filter (
+        key:
+        lib.hasPrefix "Limit" key
+        && (!(ulimitKinds ? ${key}) || ulimitValueOf key service.serviceConfig.${key} == null)
+      ) (lib.attrNames service.serviceConfig);
+    in
+    map (key: "ignores ${setting key}, which ulimit cannot express") limits
+    ++ map (key: "uses the default timeout, not ${setting key}") (
+      lib.filter unparsed [
+        "TimeoutSec"
+        "TimeoutStartSec"
+      ]
+      ++ lib.optional (typeOf service != "oneshot" && unparsed "TimeoutStopSec") "TimeoutStopSec"
+    );
 
   unsupportedOf =
     name: service:
     let
-      keys = lib.filter (
-        k: !(lib.elem k handledKeys) && !(lib.any (p: lib.hasPrefix p k) ignoredPrefixes)
-      ) (lib.attrNames service.serviceConfig);
+      handled =
+        key:
+        lib.elem key handledKeys
+        || hasPrefixIn quietPrefixes key
+        || hasPrefixIn sandboxingPrefixes key
+        || lib.hasPrefix "Limit" key;
+      keys = lib.filter (k: !(handled k)) (lib.attrNames service.serviceConfig);
+      sandboxing = lib.filter (hasPrefixIn sandboxingPrefixes) (lib.attrNames service.serviceConfig);
       privileged = lib.filter (l: lib.hasInfix "+" (flagsOf l) || lib.hasInfix "!" (flagsOf l)) (
         getList service "ExecStartPre" ++ getList service "ExecStart" ++ getList service "ExecStartPost"
       );
@@ -519,7 +723,11 @@ let
         )
       );
     in
-    lib.optional (keys != [ ]) "ignores ${lib.concatStringsSep ", " keys}"
+    lib.optional (
+      sandboxing != [ ]
+    ) "runs without systemd's sandboxing: ${lib.concatStringsSep ", " sandboxing}"
+    ++ untranslatedValuesOf service
+    ++ lib.optional (keys != [ ]) "ignores ${lib.concatStringsSep ", " keys}"
     ++ lib.optional (
       unknownSpecifiers != [ ]
     ) "leaves systemd specifiers unexpanded: ${lib.concatStringsSep ", " unknownSpecifiers}"
@@ -535,22 +743,30 @@ let
   warnings =
     lib.concatLists (
       lib.mapAttrsToList (
-        name: service: map (w: "nixosCompat: ${name} ${w}") (unsupportedOf name service)
+        name: service: map (w: "nixosGraft: ${name} ${w}") (unsupportedOf name service)
       ) (translated // scheduled)
     )
     ++ lib.optional (skipped != [ ]) ''
-      nixosCompat: not started at boot by anything finix can translate (socket-, D-Bus- or path-activated, or wanted only by sleep, shutdown or rescue targets), so left out: ${lib.concatStringsSep ", " skipped}
+      nixosGraft: not started at boot by anything finix can translate (socket-, D-Bus- or path-activated, or wanted only by sleep, shutdown or rescue targets), so left out: ${lib.concatStringsSep ", " skipped}
     ''
     ++ lib.optional (untranslatedRules != [ ]) ''
-      nixosCompat: tmpfiles rules of a type finix has no equivalent for are left out: ${lib.concatStringsSep "; " untranslatedRules}
+      nixosGraft: tmpfiles rules of a type finix has no equivalent for are left out: ${lib.concatStringsSep "; " untranslatedRules}
     ''
     ++ lib.mapAttrsToList (name: _: ''
-      nixosCompat: ${name} runs on a timer providers.scheduler has no interval for (OnCalendar `${toString (calendarOf name)}`); left out
+      nixosGraft: ${name} runs on a timer providers.scheduler has no interval for (OnCalendar `${toString (calendarOf name)}`); left out
     '') (lib.filterAttrs (name: _: intervalOf name == null) scheduled)
     ++ lib.optional (added nixos.systemd.sockets baseline.systemd.sockets != { }) ''
-      nixosCompat: socket units are not translated: ${lib.concatStringsSep ", " (lib.attrNames (added nixos.systemd.sockets baseline.systemd.sockets))}
+      nixosGraft: socket units are not translated: ${lib.concatStringsSep ", " (lib.attrNames (added nixos.systemd.sockets baseline.systemd.sockets))}
     ''
-    ++ map (w: "nixosCompat: ${w}") (lib.subtractLists baseline.warnings nixos.warnings);
+    ++ lib.mapAttrsToList (
+      name: ports:
+      "nixosGraft: ports for interface ${name} stay closed (${showPorts ports}): ginix's firewall opens ports on every interface or none"
+    ) interfacePorts
+    ++ map (
+      name:
+      "nixosGraft: services.${name} is enabled here, but ginix has a services.${name} module of its own. Enabled in both places, their units conflict; enable it in one place only."
+    ) nativelyAvailable
+    ++ map (w: "nixosGraft: ${w}") (lib.subtractLists baseline.warnings nixos.warnings);
 
   failedAssertions = c: map (a: a.message) (lib.filter (a: !a.assertion) c.assertions);
 
@@ -675,7 +891,7 @@ let
     ++ lib.concatLists (lib.mapAttrsToList directoriesOf (translated // scheduled));
 in
 {
-  options.nixosCompat = {
+  options.nixosGraft = {
     enable = lib.mkEnableOption "running services from NixOS modules";
 
     config = lib.mkOption {
@@ -703,20 +919,20 @@ in
       type = lib.types.raw;
       readOnly = true;
       description = ''
-        The NixOS evaluation of {option}`nixosCompat.config`, for inspection.
+        The NixOS evaluation of {option}`nixosGraft.config`, for inspection.
       '';
     };
   };
 
   config = lib.mkMerge [
-    { nixosCompat.evaluation = nixosEval; }
+    { nixosGraft.evaluation = nixosEval; }
 
     (lib.mkIf cfg.enable {
       inherit warnings;
 
       assertions = map (message: {
         assertion = false;
-        message = "nixosCompat: ${message}";
+        message = "nixosGraft: ${message}";
       }) (lib.subtractLists (failedAssertions baseline) (failedAssertions nixos));
 
       providers.services.units = lib.mapAttrs unitOf translated;
@@ -769,6 +985,8 @@ in
       environment.systemPackages = lib.subtractLists baseline.environment.systemPackages nixos.environment.systemPackages;
 
       services.dbus.packages = lib.subtractLists baseline.services.dbus.packages nixos.services.dbus.packages;
+
+      providers.firewall = addedPorts nixos.networking.firewall baseline.networking.firewall;
     })
   ];
 }
