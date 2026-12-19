@@ -29,7 +29,8 @@ let
       ++ modules;
     };
 
-  nixos = (evalNixos [ cfg.config ]).config;
+  nixosEval = evalNixos [ cfg.config ];
+  nixos = nixosEval.config;
   baseline = (evalNixos [ ]).config;
 
   # entries the configuration added
@@ -50,32 +51,49 @@ let
   stripFlags = line: lib.substring (lib.stringLength (flagsOf line)) (lib.stringLength line) line;
 
   # systemd's specifiers, for the ones that have a fixed meaning outside systemd
+  specifiersOf =
+    name: service:
+    let
+      user = userOf name service;
+    in
+    {
+      "%%" = "%";
+      "%n" = "${name}.service";
+      "%N" = name;
+      "%p" = name;
+      "%t" = "/run";
+      "%S" = "/var/lib";
+      "%C" = "/var/cache";
+      "%L" = "/var/log";
+      "%E" = "/etc";
+      "%T" = "/tmp";
+      "%V" = "/var/tmp";
+      "%h" = if user == null then "/root" else nixos.users.users.${user}.home or "/var/empty";
+      "%u" = if user == null then "root" else user;
+    };
+
   expand =
     name: service: s:
     let
-      user = userOf name service;
-      specifiers = {
-        "%%" = "%";
-        "%n" = "${name}.service";
-        "%N" = name;
-        "%p" = name;
-        "%t" = "/run";
-        "%S" = "/var/lib";
-        "%C" = "/var/cache";
-        "%L" = "/var/log";
-        "%E" = "/etc";
-        "%T" = "/tmp";
-        "%V" = "/var/tmp";
-        "%h" = if user == null then "/root" else nixos.users.users.${user}.home or "/var/empty";
-        "%u" = if user == null then "root" else user;
-      };
+      specifiers = specifiersOf name service;
     in
     builtins.replaceStrings (lib.attrNames specifiers) (lib.attrValues specifiers) s;
+
+  unknownSpecifiersIn =
+    name: service: s:
+    lib.subtractLists (lib.attrNames (specifiersOf name service)) (
+      lib.concatMap lib.toList (lib.filter lib.isList (builtins.split "(%.)" (toString s)))
+    );
+
+  # systemd reads `$$` as a literal `$`; the shell would expand it to its PID
+  commandOf =
+    name: service: line:
+    builtins.replaceStrings [ "$$" ] [ "\\$" ] (expand name service (stripFlags line));
 
   shellLine =
     name: service: line:
     let
-      command = expand name service (stripFlags line);
+      command = commandOf name service line;
     in
     if lib.hasInfix "-" (flagsOf line) then "${command} || true" else command;
 
@@ -110,9 +128,15 @@ let
 
   # The commands a unit runs, as one script: environment files, umask, working directory,
   # ExecStartPre, then ExecStart. A service execs its ExecStart so the supervisor sees it.
+  # A scheduler `task` has no environment of its own, so its script exports the unit's.
   scriptOf =
     name: service: kind:
     let
+      exports = lib.optionals (kind == "task") (
+        lib.mapAttrsToList (k: v: "export ${lib.toShellVar k v}") (
+          environmentOf service // { PATH = lib.makeBinPath (pathOf service); }
+        )
+      );
       line = shellLine name service;
       envFile =
         file:
@@ -132,6 +156,7 @@ let
     pkgs.writeShellScript "${name}-${kind}" (
       lib.concatLines (
         [ "set -e" ]
+        ++ exports
         ++ map envFile (getList service "EnvironmentFile")
         ++ lib.optional (umask != null) "umask ${toString umask}"
         ++ lib.optional (nofile != null) (
@@ -145,10 +170,10 @@ let
         )
         ++ map line (getList service "ExecStartPre")
         ++ (
-          if kind == "oneshot" then
-            map line (start ++ getList service "ExecStartPost")
+          if kind == "service" then
+            [ "exec ${commandOf name service (lib.last start)}" ]
           else
-            [ "exec ${expand name service (stripFlags (lib.last start))}" ]
+            map line (start ++ getList service "ExecStartPost")
         )
       )
     );
@@ -220,9 +245,12 @@ let
       ) directoryKinds
     );
 
+  # NixOS renders `path` into `environment.PATH`; the unit takes `path` itself instead
   environmentOf =
     service:
-    lib.mapAttrs (_: toString) (lib.filterAttrs (_: v: v != null) service.environment)
+    lib.mapAttrs (_: toString) (
+      lib.filterAttrs (_: v: v != null) (removeAttrs service.environment [ "PATH" ])
+    )
     // lib.listToAttrs (
       map (
         assignment:
@@ -232,6 +260,9 @@ let
         lib.nameValuePair (lib.head parts) (lib.concatStringsSep "=" (lib.tail parts))
       ) (getList service "Environment")
     );
+
+  # NixOS's default path ends in systemd, whose tools have nothing to talk to here
+  pathOf = service: lib.remove nixos.systemd.package service.path;
 
   # Template units (`foo@.service`) are instantiated by something else in NixOS, and have no
   # instance here.
@@ -245,6 +276,26 @@ let
 
   # what a unit asks to be pulled in by
   pullers = unit: unit.wantedBy ++ unit.requiredBy ++ unit.upheldBy or [ ];
+
+  # targets systemd reaches on sleep, shutdown or rescue, never on a normal boot
+  nonBootTargets = [
+    "sleep.target"
+    "suspend.target"
+    "hibernate.target"
+    "hybrid-sleep.target"
+    "suspend-then-hibernate.target"
+    "shutdown.target"
+    "halt.target"
+    "poweroff.target"
+    "reboot.target"
+    "kexec.target"
+    "final.target"
+    "umount.target"
+    "rescue.target"
+    "emergency.target"
+  ];
+
+  bootPullers = unit: lib.subtractLists nonBootTargets (pullers unit);
 
   # Unit names as the services they stand for. A target stands for what it pulls in and what
   # asks to be pulled in by it, as systemd orders a target after those.
@@ -292,11 +343,13 @@ let
   # timer-started services become scheduled tasks rather than units
   scheduled = lib.filterAttrs (name: _: timers ? ${name}) candidates;
 
-  # wanted by some target: multi-user.target, or one of this configuration's own
+  # wanted by a target reached at boot: multi-user.target, or one of this configuration's own
   started =
-    lib.attrNames (lib.filterAttrs (_: service: pullers service != [ ]) candidates)
+    lib.attrNames (lib.filterAttrs (_: service: bootPullers service != [ ]) candidates)
     ++ servicesOf (
-      lib.mapAttrsToList (name: _: "${name}.target") (lib.filterAttrs (_: t: pullers t != [ ]) targets)
+      lib.mapAttrsToList (name: _: "${name}.target") (
+        lib.filterAttrs (_: t: bootPullers t != [ ]) targets
+      )
     );
 
   # what started units pull in, transitively, if this configuration defines it
@@ -313,7 +366,8 @@ let
     }
   )) (name: candidates.${name});
 
-  # not started by anything here: socket- or D-Bus-activated, or started by a timer or path unit
+  # not started by anything here: socket-, D-Bus- or path-activated, or wanted only by a target
+  # that is not reached at boot
   skipped = lib.attrNames (
     removeAttrs candidates (lib.attrNames translated ++ lib.attrNames scheduled)
   );
@@ -330,6 +384,7 @@ let
       user = userOf name service;
       group = groupOf name service;
       environment = environmentOf service;
+      path = pathOf service;
 
       requires =
         lib.filter (n: translated ? ${n}) deps
@@ -451,8 +506,23 @@ let
       privileged = lib.filter (l: lib.hasInfix "+" (flagsOf l) || lib.hasInfix "!" (flagsOf l)) (
         getList service "ExecStartPre" ++ getList service "ExecStart" ++ getList service "ExecStartPost"
       );
+      unknownSpecifiers = lib.unique (
+        lib.concatMap (unknownSpecifiersIn name service) (
+          lib.concatMap (getList service) [
+            "ExecStartPre"
+            "ExecStart"
+            "ExecStartPost"
+            "ExecReload"
+            "EnvironmentFile"
+            "WorkingDirectory"
+          ]
+        )
+      );
     in
     lib.optional (keys != [ ]) "ignores ${lib.concatStringsSep ", " keys}"
+    ++ lib.optional (
+      unknownSpecifiers != [ ]
+    ) "leaves systemd specifiers unexpanded: ${lib.concatStringsSep ", " unknownSpecifiers}"
     ++ lib.optional (
       typeOf service != "oneshot" && getList service "ExecStartPost" != [ ]
     ) "does not run ExecStartPost"
@@ -469,7 +539,10 @@ let
       ) (translated // scheduled)
     )
     ++ lib.optional (skipped != [ ]) ''
-      nixosCompat: not started by anything finix can translate, so left out: ${lib.concatStringsSep ", " skipped}
+      nixosCompat: not started at boot by anything finix can translate (socket-, D-Bus- or path-activated, or wanted only by sleep, shutdown or rescue targets), so left out: ${lib.concatStringsSep ", " skipped}
+    ''
+    ++ lib.optional (untranslatedRules != [ ]) ''
+      nixosCompat: tmpfiles rules of a type finix has no equivalent for are left out: ${lib.concatStringsSep "; " untranslatedRules}
     ''
     ++ lib.mapAttrsToList (name: _: ''
       nixosCompat: ${name} runs on a timer providers.scheduler has no interval for (OnCalendar `${toString (calendarOf name)}`); left out
@@ -568,23 +641,37 @@ let
       lib.concatStringsSep " " (lib.drop 6 fields)
     );
 
-  settingsRules = lib.concatLists (
-    lib.mapAttrsToList (
-      _: paths:
-      lib.concatLists (
-        lib.mapAttrsToList (
-          path: types:
-          lib.mapAttrsToList (type: rule: ruleOf type path rule.mode rule.user rule.group rule.argument) types
-        ) paths
+  # each configured rule with the line it came from, which names it in warnings
+  configuredRules =
+    map
+      (line: {
+        inherit line;
+        rule = parseRule line;
+      })
+      (
+        lib.filter (line: builtins.match "[[:space:]]*(#.*)?" line == null) (
+          lib.subtractLists baseline.systemd.tmpfiles.rules nixos.systemd.tmpfiles.rules
+        )
       )
-    ) (added nixos.systemd.tmpfiles.settings baseline.systemd.tmpfiles.settings)
-  );
+    ++ lib.concatLists (
+      lib.mapAttrsToList (
+        _: paths:
+        lib.concatLists (
+          lib.mapAttrsToList (
+            path: types:
+            lib.mapAttrsToList (type: rule: {
+              line = "${type} ${path}";
+              rule = ruleOf type path rule.mode rule.user rule.group rule.argument;
+            }) types
+          ) paths
+        )
+      ) (added nixos.systemd.tmpfiles.settings baseline.systemd.tmpfiles.settings)
+    );
+
+  untranslatedRules = map (r: r.line) (lib.filter (r: r.rule == null) configuredRules);
 
   tmpfilesRules =
-    lib.filter (r: r != null) (
-      map parseRule (lib.subtractLists baseline.systemd.tmpfiles.rules nixos.systemd.tmpfiles.rules)
-      ++ settingsRules
-    )
+    map (r: r.rule) (lib.filter (r: r.rule != null) configuredRules)
     ++ lib.concatLists (lib.mapAttrsToList directoriesOf (translated // scheduled));
 in
 {
@@ -622,7 +709,7 @@ in
   };
 
   config = lib.mkMerge [
-    { nixosCompat.evaluation = evalNixos [ cfg.config ]; }
+    { nixosCompat.evaluation = nixosEval; }
 
     (lib.mkIf cfg.enable {
       inherit warnings;
@@ -636,7 +723,7 @@ in
 
       providers.scheduler.tasks = lib.mapAttrs (name: service: {
         interval = intervalOf name;
-        command = scriptOf name service "oneshot";
+        command = scriptOf name service "task";
         user = userOf name service;
         persistent = lib.elem (toString (timers.${name}.timerConfig.Persistent or false)) [
           "1"
