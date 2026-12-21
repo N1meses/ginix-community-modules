@@ -32,7 +32,7 @@ let
   # how the script names its interpreter and its commands, which is not the same answer in both
   # places it runs.
   #
-  # Named bare, they resolve against a PATH. A stage 2 unit has no PATH worth the name - a finit
+  # Named bare, they resolve against a PATH. A stage 2 unit has no PATH worth the name - a
   # unit's environment is exactly what its own unit file says - so there they are store paths,
   # which is what the no-initrd path needs and what it was given.
   #
@@ -86,9 +86,9 @@ let
     gid = name: if lookupGid name == null then name else toString (lookupGid name);
   };
 
-  # finix gives every neededForBoot filesystem its own initrd mount task, named
+  # finix gives every neededForBoot filesystem its own initrd mount unit, named
   # after the mountpoint it mounts. these two mirror `escapePath` and the
-  # prefix test in finix's `modules/lib/utils.nix` and `modules/finit/mount.nix`
+  # prefix test in finix's `modules/lib/utils.nix` and `modules/boot/initrd-mount.nix`
   # respectively; they are duplicated rather than imported because this module
   # is evaluated as a plain nixos module and has no access to finix's `utils`.
   escapePath =
@@ -115,7 +115,7 @@ let
 
   # an entry may only be set up once every volume it touches is mounted: the one
   # backing the persistent copies, and the ones its mountpoints live on.
-  conditionsFor =
+  mountUnitsFor =
     stateConfig:
     let
       paths = [
@@ -125,9 +125,7 @@ let
       ++ map (f: f.file) (getAllFiles stateConfig);
       mountPoints = lib.unique (lib.filter (m: m != null) (map mountPointFor paths));
     in
-    lib.concatMapStringsSep "," (m: "task/mount-${escapePath m}/success") (
-      lib.sort (a: b: a < b) mountPoints
-    );
+    map (m: "mount-${escapePath m}") (lib.sort (a: b: a < b) mountPoints);
 
   # one unit per `preserveAt` entry, so each volume is set up as soon as it is
   # available instead of every entry waiting on the slowest one.
@@ -155,8 +153,8 @@ let
   # a preserved path that cannot be set up is a bad reason to refuse to boot, so
   # every entry is guarded (see `guard` in lib.nix) and this script always exits
   # 0. the cost is that failures are only ever reported, never enforced - hence
-  # writing to the console directly, so the warning is visible even though finit
-  # is told the task succeeded.
+  # writing to the console directly, so the warning is visible even though the
+  # unit succeeds.
   # `#!` the same way the commands are named, which `shellFor` decides: a store path for stage
   # 2, where nothing guarantees /bin/sh before activation, and /bin/sh in the initrd, where a
   # store path would not survive being copied into the image. See `commandsFor`.
@@ -254,7 +252,7 @@ in
     # waits for it; see `options.providers.services.units` above.
     assertions = lib.optionals config.boot.initrd.enable (
       map (entry: {
-        assertion = conditionsFor entry.stateConfig != "";
+        assertion = mountUnitsFor entry.stateConfig != [ ];
         message = ''
           preservation: no `neededForBoot` filesystem provides
           "${entry.stateConfig.persistentStoragePath}". The preserved paths are set
@@ -264,19 +262,22 @@ in
       }) entries
     );
 
-    boot.initrd.contents = lib.mkIf config.boot.initrd.enable (
-      lib.concatMap (entry: [
-        {
-          target = "/usr/local/bin/${entry.unit}";
-          source = mkScript "initrd" entry;
-        }
-        {
-          target = "/etc/finit.d/${entry.unit}.conf";
-          source = pkgs.writeText "${entry.unit}-finit-initrd.conf" ''
-            run [S] name:${entry.unit} <${conditionsFor entry.stateConfig}> ${entry.unit}
-          '';
-        }
-      ]) entries
+    # one initrd unit per entry, after the mounts it needs; the switch to the real system
+    # waits for all of them
+    providers.services.initrd.units = lib.mkIf config.boot.initrd.enable (
+      lib.listToAttrs (
+        map (
+          entry:
+          lib.nameValuePair entry.unit {
+            description = "mount preserved state on ${entry.stateConfig.persistentStoragePath}";
+            requires = mountUnitsFor entry.stateConfig;
+            type.oneshot.command = toString (mkScript "initrd" entry);
+          }
+        ) entries
+      )
+      // {
+        switch-root.requires = map (entry: entry.unit) entries;
+      }
     );
 
     # one unit per entry here too, for the reason the initrd has one script per entry: a volume
