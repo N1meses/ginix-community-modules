@@ -98,26 +98,57 @@ let
   stripFlags = line: lib.substring (lib.stringLength (flagsOf line)) (lib.stringLength line) line;
 
   # systemd's specifiers, for the ones that have a fixed meaning outside systemd
+  # A user service is translated once per user in nixosGraft.users; each copy carries the
+  # user it runs for as `graftUser`.
+  graftUserOf = service: service.graftUser or null;
+
+  homeOf = user: config.users.users.${user}.home or "/home/${user}";
+
+  # Where a user service's StateDirectory= and friends live: the XDG defaults, as in systemd's
+  # user manager. RuntimeDirectory= has no fixed path without $XDG_RUNTIME_DIR.
+  userBasesOf = user: {
+    StateDirectory = "${homeOf user}/.local/state";
+    CacheDirectory = "${homeOf user}/.cache";
+    LogsDirectory = "${homeOf user}/.local/state/log";
+    ConfigurationDirectory = "${homeOf user}/.config";
+  };
+
   specifiersOf =
     name: service:
     let
       user = userOf name service;
+      graftUser = graftUserOf service;
+      common = {
+        "%%" = "%";
+        "%n" = "${name}.service";
+        "%N" = name;
+        "%p" = name;
+        "%T" = "/tmp";
+        "%V" = "/var/tmp";
+      };
     in
-    {
-      "%%" = "%";
-      "%n" = "${name}.service";
-      "%N" = name;
-      "%p" = name;
-      "%t" = "/run";
-      "%S" = "/var/lib";
-      "%C" = "/var/cache";
-      "%L" = "/var/log";
-      "%E" = "/etc";
-      "%T" = "/tmp";
-      "%V" = "/var/tmp";
-      "%h" = if user == null then "/root" else nixos.users.users.${user}.home or "/var/empty";
-      "%u" = if user == null then "root" else user;
-    };
+    common
+    // (
+      if graftUser != null then
+        {
+          "%S" = (userBasesOf graftUser).StateDirectory;
+          "%C" = (userBasesOf graftUser).CacheDirectory;
+          "%L" = (userBasesOf graftUser).LogsDirectory;
+          "%E" = (userBasesOf graftUser).ConfigurationDirectory;
+          "%h" = homeOf graftUser;
+          "%u" = graftUser;
+        }
+      else
+        {
+          "%t" = "/run";
+          "%S" = "/var/lib";
+          "%C" = "/var/cache";
+          "%L" = "/var/log";
+          "%E" = "/etc";
+          "%h" = if user == null then "/root" else nixos.users.users.${user}.home or "/var/empty";
+          "%u" = if user == null then "root" else user;
+        }
+    );
 
   expand =
     name: service: s:
@@ -147,7 +178,13 @@ let
   typeOf =
     service: get service "Type" (if getList service "ExecStart" == [ ] then "oneshot" else "simple");
 
-  userOf = name: service: get service "User" (if get service "DynamicUser" false then name else null);
+  # A user service runs as the user whose tree it is in, so it names no user
+  userOf =
+    name: service:
+    if graftUserOf service != null then
+      null
+    else
+      get service "User" (if get service "DynamicUser" false then name else null);
 
   groupOf =
     name: service:
@@ -304,6 +341,14 @@ let
         ++ exports
         ++ map envFile (getList service "EnvironmentFile")
         ++ lib.optional (umask != null) "umask ${toString umask}"
+        # A user's directories are not tmpfiles' to create: they live in the user's home
+        ++ lib.optionals (graftUserOf service != null) (
+          lib.concatLists (
+            lib.mapAttrsToList (
+              kind: base: map (path: "mkdir -p ${lib.escapeShellArg path}") (directoryPathsOf service kind base)
+            ) (directoryBasesOf service)
+          )
+        )
         ++ ulimitLinesOf service
         ++ lib.optional (workDir != null) (
           let
@@ -321,24 +366,86 @@ let
       )
     );
 
-  # `$MAINPID` is systemd's; it is available here only through a pid file
-  reloadOf =
+  dinitBackend = (config.providers.services.backend or null) == "dinit";
+
+  # `$MAINPID` is systemd's. Here it comes from a pid file, or from dinit, which reports a
+  # system unit's process ID in `dinitctl status`. `null` if neither has it.
+  mainPidOf =
     name: service:
     let
-      lines = getList service "ExecReload";
       pidFile = get service "PIDFile" null;
+    in
+    if pidFile != null then
+      "$(cat ${pidFile})"
+    else if dinitBackend && graftUserOf service == null then
+      "$(${lib.getExe' config.dinit.package "dinitctl"} status ${name} | ${lib.getExe pkgs.gnused} -n 's/^ *Process ID: //p')"
+    else
+      null;
+
+  # ExecReload or ExecStop as one script. `null` if there are none, or if they need
+  # `$MAINPID` and nothing has it.
+  pidScriptOf =
+    name: service: key:
+    let
+      lines = getList service key;
+      mainPid = mainPidOf name service;
       withPid =
         l:
-        builtins.replaceStrings [ "$MAINPID" "\${MAINPID}" ] [ "$(cat ${pidFile})" "$(cat ${pidFile})" ] l;
+        if mainPid == null then
+          l
+        else
+          builtins.replaceStrings [ "$MAINPID" "\${MAINPID}" ] [ mainPid mainPid ] l;
       usesPid = lib.any (l: lib.hasInfix "MAINPID" l) lines;
     in
-    if lines == [ ] || (usesPid && pidFile == null) then
+    if lines == [ ] || (usesPid && mainPid == null) then
       null
     else
-      pkgs.writeShellScript "${name}-reload" ''
+      pkgs.writeShellScript "${name}-${lib.toLower (lib.removePrefix "Exec" key)}" ''
         set -e
         ${lib.concatMapStringsSep "\n" (l: withPid (shellLine name service l)) lines}
       '';
+
+  reloadOf = name: service: pidScriptOf name service "ExecReload";
+
+  # ---- restart and stop, where providers.services has them ----
+
+  # A providers.services feature newer ginix has. Missing is the same as unsupported, so this
+  # evaluates against a ginix without them too.
+  supports = feature: config.providers.services.supportedFeatures.${feature} or false;
+
+  # Restart= in the contract's terms. on-abnormal, on-abort and on-watchdog are failures of
+  # kinds the contract does not tell apart. `null` for on-success, which it cannot express.
+  restartValues = {
+    no = "never";
+    always = "always";
+    on-failure = "on-failure";
+    on-abnormal = "on-failure";
+    on-abort = "on-failure";
+    on-watchdog = "on-failure";
+  };
+
+  restartOf = service: restartValues.${get service "Restart" "no"} or null;
+
+  stopSignals = [
+    "HUP"
+    "INT"
+    "QUIT"
+    "TERM"
+    "KILL"
+    "USR1"
+    "USR2"
+  ];
+
+  # KillSignal= by name, without `SIG`. `null` for TERM, the default, and for what the contract
+  # has no name for.
+  stopSignalOf =
+    service:
+    let
+      signal = lib.removePrefix "SIG" (toString (get service "KillSignal" "SIGTERM"));
+    in
+    if signal != "TERM" && lib.elem signal stopSignals then signal else null;
+
+  stopCommandOf = name: service: pidScriptOf name service "ExecStop";
 
   readinessOf =
     service:
@@ -391,16 +498,24 @@ let
     ConfigurationDirectory = "/etc";
   };
 
+  directoryBasesOf =
+    service: if graftUserOf service != null then userBasesOf (graftUserOf service) else directoryKinds;
+
+  # A unit's directories of one kind. `source:destination` makes a symlink in newer systemd;
+  # the source is the directory.
+  directoryPathsOf =
+    service: kind: base:
+    map (entry: "${base}/${lib.head (lib.splitString ":" entry)}") (
+      lib.filter (d: d != "") (lib.concatMap (lib.splitString " ") (getList service kind))
+    );
+
   # `$STATE_DIRECTORY` and friends, which systemd sets and NixOS modules read
   directoryVariablesOf =
     service:
     lib.concatMapAttrs (
       kind: base:
       let
-        # `source:destination` makes a symlink in newer systemd; the source is the directory
-        paths = map (entry: "${base}/${lib.head (lib.splitString ":" entry)}") (
-          lib.filter (d: d != "") (lib.concatMap (lib.splitString " ") (getList service kind))
-        );
+        paths = directoryPathsOf service kind base;
         variable = {
           StateDirectory = "STATE_DIRECTORY";
           RuntimeDirectory = "RUNTIME_DIRECTORY";
@@ -410,7 +525,7 @@ let
         };
       in
       lib.optionalAttrs (paths != [ ]) { ${variable.${kind}} = lib.concatStringsSep ":" paths; }
-    ) directoryKinds;
+    ) (directoryBasesOf service);
 
   # StateDirectory= and friends, as tmpfiles rules
   directoriesOf =
@@ -575,15 +690,41 @@ let
     removeAttrs candidates (lib.attrNames translated ++ lib.attrNames scheduled)
   );
 
-  unitOf =
+  # what a unit runs, and how it starts, stops and reloads
+  lifecycleOf =
     name: service:
     let
       kind = if typeOf service == "oneshot" then "oneshot" else "service";
+    in
+    {
+      ${kind} = {
+        command = scriptOf name service kind;
+        restartIfChanged = service.restartIfChanged or true;
+        reloadTriggers = service.restartTriggers or [ ] ++ service.reloadTriggers or [ ];
+        startTimeout = seconds (get service "TimeoutStartSec" (get service "TimeoutSec" null));
+      }
+      // lib.optionalAttrs (kind == "service") (
+        {
+          readiness = readinessOf service;
+          reload = reloadOf name service;
+          stopTimeout = seconds (get service "TimeoutStopSec" (get service "TimeoutSec" null));
+        }
+        // lib.optionalAttrs (supports "restart") { restart = restartOf service; }
+        // lib.optionalAttrs (supports "stopCommand") { stopCommand = stopCommandOf name service; }
+        // lib.optionalAttrs (supports "stopSignal") { stopSignal = stopSignalOf service; }
+      );
+    };
+
+  descriptionOf = name: service: if service.description != "" then service.description else name;
+
+  unitOf =
+    name: service:
+    let
       directories = directoriesOf name service;
       deps = lib.unique (lib.remove name (orderedAfter service));
     in
     {
-      description = if service.description != "" then service.description else name;
+      description = descriptionOf name service;
       user = userOf name service;
       group = groupOf name service;
       environment = environmentOf service;
@@ -598,18 +739,83 @@ let
         )
         ++ lib.optional (directories != [ ]) "tmpfiles-setup";
 
-      type.${kind} = {
-        command = scriptOf name service kind;
-        restartIfChanged = service.restartIfChanged;
-        reloadTriggers = service.restartTriggers ++ service.reloadTriggers;
-        startTimeout = seconds (get service "TimeoutStartSec" (get service "TimeoutSec" null));
-      }
-      // lib.optionalAttrs (kind == "service") {
-        readiness = readinessOf service;
-        reload = reloadOf name service;
-        stopTimeout = seconds (get service "TimeoutStopSec" (get service "TimeoutSec" null));
-      };
+      type = lifecycleOf name service;
     };
+
+  # ---- systemd.user.services ----
+
+  userDefined = lib.filterAttrs (name: service: service.enable && !(lib.hasInfix "@" name)) (
+    added nixos.systemd.user.services baseline.systemd.user.services
+  );
+
+  userCandidates = lib.filterAttrs (_: service: !(fromUnitFile service)) userDefined;
+
+  # A user's tree starts with their session. These are the targets a session reaches in
+  # systemd's user manager; graphical-session.target only in a graphical one.
+  sessionTargets = [
+    "default.target"
+    "graphical-session.target"
+  ];
+
+  # the user services among unit names; user targets are not followed
+  userServicesIn =
+    units:
+    lib.filter (n: userCandidates ? ${n}) (
+      map (lib.removeSuffix ".service") (lib.filter (lib.hasSuffix ".service") units)
+    );
+
+  # started with the session, and what those pull in
+  userTranslated = lib.genAttrs (map (x: x.key) (
+    builtins.genericClosure {
+      startSet = map (key: { inherit key; }) (
+        lib.attrNames (
+          lib.filterAttrs (
+            _: service: lib.any (t: lib.elem t sessionTargets) (pullers service)
+          ) userCandidates
+        )
+      );
+      operator =
+        { key }:
+        let
+          service = userCandidates.${key};
+        in
+        map (key: { inherit key; }) (userServicesIn (service.requires ++ service.wants ++ service.bindsTo));
+    }
+  )) (name: userCandidates.${name});
+
+  userSkipped = lib.attrNames (removeAttrs userCandidates (lib.attrNames userTranslated));
+
+  # A user's copy of a user service. Its tree holds only the user's units, so it requires only
+  # those; ordering against system units is left to the session starting after boot.
+  userUnitOf =
+    user: name: service':
+    let
+      service = service' // {
+        graftUser = user;
+      };
+    in
+    {
+      description = descriptionOf name service;
+      environment = environmentOf service;
+      path = pathOf service;
+      requires = lib.filter (n: userTranslated ? ${n}) (
+        lib.unique (lib.remove name (userServicesIn service.after))
+      );
+      type = lifecycleOf name service;
+    };
+
+  # Warnings name a user service once, as translated for the first user. Only specifiers and
+  # directories differ between users, and neither changes what is unsupported.
+  userWarningsOf =
+    name: service:
+    lib.optionals (cfg.users != [ ]) (
+      unsupportedOf name (
+        service
+        // {
+          graftUser = lib.head cfg.users;
+        }
+      )
+    );
 
   # OnCalendar= values for the intervals providers.scheduler has
   intervals = {
@@ -709,6 +915,19 @@ let
       ) (lib.attrNames service.serviceConfig);
     in
     map (key: "ignores ${setting key}, which ulimit cannot express") limits
+    ++ lib.optional (
+      typeOf service != "oneshot"
+      && supports "restart"
+      && service.serviceConfig ? Restart
+      && restartOf service == null
+    ) "ignores ${setting "Restart"}, which providers.services cannot express"
+    ++ lib.optional (
+      typeOf service != "oneshot"
+      && supports "stopSignal"
+      && service.serviceConfig ? KillSignal
+      && stopSignalOf service == null
+      && lib.removePrefix "SIG" (toString service.serviceConfig.KillSignal) != "TERM"
+    ) "is stopped with TERM, not ${setting "KillSignal"}"
     ++ map (key: "uses the default timeout, not ${setting key}") (
       lib.filter unparsed [
         "TimeoutSec"
@@ -720,9 +939,16 @@ let
   unsupportedOf =
     name: service:
     let
+      # translated only for services, and only where providers.services has them
+      featureKeys = lib.optionals (typeOf service != "oneshot") (
+        lib.optional (supports "restart") "Restart"
+        ++ lib.optional (supports "stopSignal") "KillSignal"
+        ++ lib.optional (supports "stopCommand") "ExecStop"
+      );
       handled =
         key:
         lib.elem key handledKeys
+        || lib.elem key featureKeys
         || hasPrefixIn quietPrefixes key
         || hasPrefixIn sandboxingPrefixes key
         || lib.hasPrefix "Limit" key;
@@ -755,7 +981,19 @@ let
     ++ lib.optional (
       typeOf service != "oneshot" && getList service "ExecStartPost" != [ ]
     ) "does not run ExecStartPost"
-    ++ lib.optional (getList service "ExecStop" != [ ]) "does not run ExecStop"
+    ++ lib.optional (
+      getList service "ExecStop" != [ ]
+      && !(typeOf service != "oneshot" && supports "stopCommand" && stopCommandOf name service != null)
+    ) "does not run ExecStop"
+    ++ lib.optional (
+      dinitBackend
+      && !(supports "restart")
+      && typeOf service != "oneshot"
+      && get service "Restart" "no" == "no"
+    ) "is restarted by dinit whenever it exits; systemd would leave it stopped (Restart=no)"
+    ++ lib.optional (
+      graftUserOf service != null && getList service "RuntimeDirectory" != [ ]
+    ) "gets no RuntimeDirectory as a user service, which has no fixed path without $XDG_RUNTIME_DIR"
     ++ lib.optional (privileged != [ ]) "runs `+`/`!` commands as the unit's user, not root"
     ++ lib.optional (
       getList service "ExecReload" != [ ] && reloadOf name service == null
@@ -790,8 +1028,22 @@ let
     ++ lib.optional (unitFileOnly != [ ]) ''
       nixosGraft: defined by a unit file a package ships, which is not read, so left out: ${lib.concatStringsSep ", " unitFileOnly}. Write their providers.services.units yourself.
     ''
-    ++ lib.optional (userServices != [ ]) ''
-      nixosGraft: user services are not translated, as ginix runs no user service manager: ${lib.concatStringsSep ", " userServices}. Start them from your session.
+    ++ lib.concatLists (
+      lib.mapAttrsToList (
+        name: service: map (w: "nixosGraft: user service ${name} ${w}") (userWarningsOf name service)
+      ) userTranslated
+    )
+    ++ lib.optional (cfg.users == [ ] && userTranslated != { }) ''
+      nixosGraft: user services are translated for the users in nixosGraft.users, which is empty, so left out: ${lib.concatStringsSep ", " (lib.attrNames userTranslated)}
+    ''
+    ++ lib.optional (userSkipped != [ ]) ''
+      nixosGraft: user services not started with the session (wanted by neither default.target nor graphical-session.target, nor pulled in by one that is), so left out: ${lib.concatStringsSep ", " userSkipped}
+    ''
+    ++ lib.optional (userUnitFileOnly != [ ]) ''
+      nixosGraft: user services defined by a unit file a package ships, which is not read, so left out: ${lib.concatStringsSep ", " userUnitFileOnly}
+    ''
+    ++ lib.optional (userOtherUnits != [ ]) ''
+      nixosGraft: user timer and socket units are not translated: ${lib.concatStringsSep ", " userOtherUnits}
     ''
     ++ lib.optional (pamWanted != [ ]) ''
       nixosGraft: PAM is managed by ginix, so these NixOS PAM services are left out: ${lib.concatStringsSep ", " pamWanted}. Define what you need in security.pam.services.
@@ -804,11 +1056,13 @@ let
     ''
     ++ map (w: "nixosGraft: ${w}") (lib.subtractLists baseline.warnings nixos.warnings);
 
-  userServices = lib.attrNames (
-    lib.filterAttrs (_: service: service.enable) (
-      added nixos.systemd.user.services baseline.systemd.user.services
-    )
-  );
+  userUnitFileOnly = lib.attrNames (lib.filterAttrs (_: fromUnitFile) userDefined);
+
+  userOtherUnits =
+    map (n: "${n}.timer") (lib.attrNames (added nixos.systemd.user.timers baseline.systemd.user.timers))
+    ++ map (n: "${n}.socket") (
+      lib.attrNames (added nixos.systemd.user.sockets baseline.systemd.user.sockets)
+    );
 
   failedAssertions = c: map (a: a.message) (lib.filter (a: !a.assertion) c.assertions);
 
@@ -936,6 +1190,19 @@ in
   options.nixosGraft = {
     enable = lib.mkEnableOption "running services from NixOS modules";
 
+    users = lib.mkOption {
+      type = with lib.types; listOf str;
+      default = [ ];
+      example = [ "alice" ];
+      description = ''
+        Users the configuration's `systemd.user.services` run for. In NixOS they run for every
+        user; here each of these users gets a copy in
+        {option}`providers.services.users.<name>.units`, started with their session.
+
+        Empty leaves user services out, with a warning.
+      '';
+    };
+
     config = lib.mkOption {
       type = lib.types.deferredModule;
       default = { };
@@ -951,7 +1218,8 @@ in
         NixOS configuration whose services run on this system.
 
         It is evaluated as a NixOS system of its own, with every NixOS module available. What
-        it adds to NixOS's defaults is translated: systemd services, users and groups, `/etc`
+        it adds to NixOS's defaults is translated: systemd services (user services for
+        {option}`nixosGraft.users`), users and groups, `/etc`
         entries, tmpfiles rules, packages, D-Bus packages, wrappers and firewall ports. PAM and
         polkit are left to ginix. Everything else, such as kernel modules, is ignored.
         Sandboxing is dropped.
@@ -979,6 +1247,12 @@ in
       }) (lib.subtractLists (failedAssertions baseline) (failedAssertions nixos));
 
       providers.services.units = lib.mapAttrs unitOf translated;
+
+      providers.services.users = lib.mkIf (userTranslated != { }) (
+        lib.genAttrs cfg.users (user: {
+          units = lib.mapAttrs (userUnitOf user) userTranslated;
+        })
+      );
 
       providers.scheduler.tasks = lib.mapAttrs (name: service: {
         interval = intervalOf name;
