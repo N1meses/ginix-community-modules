@@ -23,10 +23,11 @@ configured. What it adds is translated:
 | `systemd.timers` (and `startAt`) | `providers.scheduler.tasks` |
 | `systemd.tmpfiles.rules`, `.settings`, `StateDirectory=` and friends | `providers.services.tmpfiles.rules` |
 | `users.users`, `users.groups`, `DynamicUser=` | `users.users`, `users.groups` |
-| `environment.etc` | `environment.etc` |
+| `environment.etc`, except `pam.d/` | `environment.etc` |
 | `environment.systemPackages` | `environment.systemPackages` |
 | `networking.firewall` ports | `providers.firewall` |
-| `services.dbus.packages` | `services.dbus.packages` |
+| `services.dbus.packages`, except NixOS's system profile | `services.dbus.packages` |
+| `security.wrappers` | `security.wrappers` |
 
 ## How services translate
 
@@ -61,6 +62,12 @@ configured. What it adds is translated:
   configuration changes them.
 - `ExecStop`, `ExecStartPost` on a service, socket units and `LoadCredential` are not
   supported.
+- PAM and polkit belong to ginix. NixOS PAM services are left out and named in a warning;
+  define them in `security.pam.services`. A configuration that enables polkit gets a warning
+  to enable ginix's `services.polkit`, and its `security.polkit.extraConfig` is left out.
+- `systemd.user.services` are not translated: ginix runs no user service manager.
+- A unit defined only by a unit file in `systemd.packages`, with neither `ExecStart` nor
+  `Type` set in Nix, is left out: the unit file is not read.
 - Timers translate only for the intervals `providers.scheduler` has (`daily`, `hourly`, ...).
 - tmpfiles rules translate for the types `providers.services.tmpfiles` has an equivalent for
   (`d`, `D`, `v`, `q`, `Q`, `f`, `F`, `L`, `z`, `Z`, `r`, `R`). Others, such as `C` and `w`,
